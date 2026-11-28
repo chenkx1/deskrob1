@@ -113,10 +113,10 @@ void user_init(void){
 }
 
 
-void user_loop(void){
+void user_loop(bool render){
 	static uint32_t systick = 0;
 	systick = HAL_GetTick();
-	gui_context_run();
+	if (render) gui_context_run();
 	/* 控件遍历完成后非阻塞排空消息队列，
 	 * 此时调用 gui_context_open_page 等 UI API 才安全 */
 	app_msg_pump();

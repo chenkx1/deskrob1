@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include "event/event.h"
 #include "context/message.h"
+#include "UI_Task.h"
+#include "other_app.h"
 
 // 滑动手势缓存
 uint8_t g_touch_move = 0;
@@ -56,6 +58,8 @@ bool event_poll(void)
     {
         return false;
     }
+
+    ui_standby_note_activity();
 
     msg_t m = {E_MSG_TYPE_TOUCHEVENT, E_TOUCH_DOWN, MAKEDWORD(x[0], y[0])};
 

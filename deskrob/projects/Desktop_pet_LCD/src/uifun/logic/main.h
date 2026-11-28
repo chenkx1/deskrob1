@@ -44,4 +44,7 @@ void ui_main_on_progress_changed(progress_t *progress, uint16_t val);
  */
 void ui_main_on_animation_play_end(animation_t *animation);
 
+void ui_main_on_face_tap(void);
+void ui_main_on_wake_tap(void);
+
 #endif /*_LOGIC_MAIN_H_*/

@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <math.h>
 
+#define INFRARED_FRAME_SIZE 1544
+
 
 typedef struct{
 	uint8_t head_flag;
@@ -21,9 +23,12 @@ typedef struct {
 } head_tracker_t;
 
 
+/* Legacy diagnostics require a complete INFRARED_FRAME_SIZE buffer. */
 int check_infrared_frame(uint8_t *data);
 float find_max_temp_point(uint8_t *frame, int *max_x, int *max_y);
 int get_heat_center(uint8_t *frame, float delta_threshold, float *center_x, float *center_y);
+/* 1: valid coordinates, 2: jump pending, 0: no region, -1: invalid temperature data. */
+void infrared_reset_tracking(void);
 int get_head_tracking_coords(uint8_t *frame, float threshold_offset, float *out_x, float *out_y);
 
 

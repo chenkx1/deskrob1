@@ -1,11 +1,16 @@
 #ifndef _GIMBAL_TASK_H_
 #define _GIMBAL_TASK_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "csi_kernel.h"
 #include "Gimbal.h"
 
 void Gimbal_Task_Create(void);
+
+/* Enable thermal tracking in task context. Disabling holds automatic motion;
+ * manual set/add/hold commands take precedence until settled and for at least 750 ms. */
+void gimbal_tracking_set_enabled(bool enabled);
 
 /**
  * @brief 设置目标角度(任务会平滑移动到该角度)

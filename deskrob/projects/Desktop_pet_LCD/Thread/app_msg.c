@@ -7,6 +7,7 @@
  *   确保控件遍历完成后再执行 gui_context_open_page 等 UI 操作
  */
 #include "app_msg.h"
+#include "UI_Task.h"
 #include "context/guicontext.h"
 #include "logic/main.h"
 #include "logic/page3.h"
@@ -68,24 +69,28 @@ static void ui_dispatch(const app_msg_t *msg)
 
     switch (msg->type) {
     case APP_MSG_OPEN_PAGE:
+        ui_standby_note_activity();
         if (msg->data.page < APP_PAGE_NUM) {
             gui_context_open_page(msg->data.page);
         }
         break;
 
     case APP_MSG_SWIPE_LEFT:
+        ui_standby_note_activity();
         if (cur < APP_PAGE_NUM) {
             gui_context_open_page(s_swipe_left_next[cur]);
         }
         break;
 
     case APP_MSG_SWIPE_RIGHT:
+        ui_standby_note_activity();
         if (cur < APP_PAGE_NUM) {
             gui_context_open_page(s_swipe_right_next[cur]);
         }
         break;
 
     case APP_MSG_TAP_SINGLE:
+        ui_standby_note_activity();
         /* 单击语义按当前页分发，其他页面忽略 */
         if (cur == 0) {
             ui_main_on_face_tap();
@@ -95,10 +100,12 @@ static void ui_dispatch(const app_msg_t *msg)
         break;
 
     case APP_MSG_TAP_DOUBLE:
+        ui_standby_note_activity();
         ui_main_on_wake_tap();
         break;
 
     case APP_MSG_INTERACT:
+        ui_standby_note_activity();
         /* 语音交互命中等同有效操作：唤醒待机并切换表情 */
         ui_main_on_face_tap();
         break;
@@ -127,6 +134,7 @@ static void ui_dispatch(const app_msg_t *msg)
 		break;
 		
 	case APP_MSG_WORD:
+        ui_standby_note_activity();
 		//缓存单词数据，一次性显示
 		s_word = msg->data.word_data;
 		if (gui_context_get_current_page() == 6) {

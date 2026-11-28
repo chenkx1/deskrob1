@@ -4,7 +4,7 @@
 #include "ui_res_image.h"
 #include <drv/tick.h>
 #include "Gimbal.h"
-#include "gimbal_task.h"
+#include "Gimbal_Task.h"
 #include "app_msg.h"
 #include <log.h>
 
@@ -26,25 +26,7 @@ static uint16_t idle_seconds = 0;        /* 无操作累计秒数 */
 static uint8_t standby = 0;              /* 待机标志：仅 UI_Task 读写 */
 
 /* 红外中心跟踪(PID)相关：按键2启动/停止 */
-#define TRACK_FRAME_CENTER_X  15.5f       /* 红外帧(32x24)水平中心 */
-#define TRACK_FRAME_CENTER_Y  11.5f       /* 红外帧(32x24)垂直中心 */
-#define PID_KP                0.7f        /* 比例系数：越小越平滑，越大越灵敏 */
-#define PID_KI                0.05f       /* 积分系数：消除稳态偏差，过大易振荡 */
-#define PID_KD                0.25f        /* 微分系数：作用于低通后误差，避免放大坐标噪声 */
-#define PID_INTEGRAL_LIMIT    20.0f       /* 积分限幅，防积分饱和 */
-#define PID_OUTPUT_LIMIT      2.0f        /* 单周期角度输出限幅(度)：误差大时匀速追赶 */
-#define PID_ERR_ALPHA         0.6f        /* 误差低通系数：抑制红外坐标逐帧跳动 */
-#define TRACK_DEADZONE        2.0f        /* 死区：误差小于该值不动作，防中心抖动 */
-
-static uint8_t tracking_enable = 0;       /* 跟踪使能标志 */
-static float   pid_pan_integral = 0.0f;
-static float   pid_pan_last_err = 0.0f;
-static float   pid_pan_err_filt = 0.0f;   /* PAN误差低通状态 */
-static float   pid_pan_move_acc = 0.0f;   /* PAN小数度数累积器 */
-static float   pid_tilt_integral = 0.0f;
-static float   pid_tilt_last_err = 0.0f;
-static float   pid_tilt_err_filt = 0.0f;  /* TILT误差低通状态 */
-static float   pid_tilt_move_acc = 0.0f;  /* TILT小数度数累积器 */
+static uint8_t tracking_enable = 0;
 
 void animation_init(void) {
     standby = 0;
@@ -65,6 +47,7 @@ void animation_init(void) {
 }
 
 void ui_main_on_page_open(uint8_t page) {
+    gimbal_tracking_set_enabled(tracking_enable);
     animation_init();
     face_count = 0;
     ui_set_page_switch_blocked(0);
@@ -77,18 +60,10 @@ void animation_switch(animation_t *animation) {
     last_ani = animation;
 }
 
-/* 启动/停止红外中心跟踪，并复位PID状态 */
+/* 启动或停止红外跟踪 */
 static void tracking_toggle(void) {
     tracking_enable = !tracking_enable;
-
-    pid_pan_integral = 0.0f;
-    pid_pan_last_err = 0.0f;
-    pid_pan_err_filt = 0.0f;
-    pid_pan_move_acc = 0.0f;
-    pid_tilt_integral = 0.0f;
-    pid_tilt_last_err = 0.0f;
-    pid_tilt_err_filt = 0.0f;
-    pid_tilt_move_acc = 0.0f;
+    gimbal_tracking_set_enabled(tracking_enable);
 
     if (tracking_enable) {
         LOG_INFO("Tracking ON");
@@ -147,109 +122,6 @@ void ui_main_on_wake_tap(void) {
 void ui_main_on_timer(uint32_t millisecond, uint32_t count) {
     static uint64_t last_ms = 0;
     uint64_t current_ms = csi_tick_get_ms();
-
-    /* 红外中心PID跟踪：红外数据约125ms更新一次(8次/秒)，
-     * 控制周期与数据周期对齐，避免在相同数据上重复计算 */
-    static uint64_t last_track_ms = 0;
-    if (tracking_enable && (current_ms >= last_track_ms + 125)) {
-        last_track_ms = current_ms;
-
-        coordinate_t coord;
-        app_msg_get_coonrdinate(&coord);
-
-        /* 误差 = 热源中心 - 画面中心 */
-        float err_x = (float)coord.x - TRACK_FRAME_CENTER_X;
-        float err_y = (float)coord.y - TRACK_FRAME_CENTER_Y;
-
-        float out_pan  = 0.0f;
-        float out_tilt = 0.0f;
-
-        /* ---- 水平(PAN)：以x误差驱动 ---- */
-        if (err_x > TRACK_DEADZONE || err_x < -TRACK_DEADZONE) {
-            /* 误差低通：抑制红外坐标逐帧跳动，避免微分项放大噪声 */
-            pid_pan_err_filt = PID_ERR_ALPHA * err_x
-                             + (1.0f - PID_ERR_ALPHA) * pid_pan_err_filt;
-
-            /* 条件积分：PD项未饱和或误差反向时才积分，防积分饱和导致乱动 */
-            float pd_pan = PID_KP * pid_pan_err_filt
-                         + PID_KD * (pid_pan_err_filt - pid_pan_last_err);
-            if ((pd_pan < PID_OUTPUT_LIMIT && pd_pan > -PID_OUTPUT_LIMIT)
-                || (pd_pan * pid_pan_err_filt < 0.0f)) {
-                pid_pan_integral += pid_pan_err_filt;
-                if (pid_pan_integral >  PID_INTEGRAL_LIMIT) pid_pan_integral =  PID_INTEGRAL_LIMIT;
-                if (pid_pan_integral < -PID_INTEGRAL_LIMIT) pid_pan_integral = -PID_INTEGRAL_LIMIT;
-            }
-            pid_pan_last_err = pid_pan_err_filt;
-
-            out_pan = pd_pan + PID_KI * pid_pan_integral;
-            if (out_pan >  PID_OUTPUT_LIMIT) out_pan =  PID_OUTPUT_LIMIT;
-            if (out_pan < -PID_OUTPUT_LIMIT) out_pan = -PID_OUTPUT_LIMIT;
-
-            /* 小数累积：不足1度的输出不再被截断丢弃，平均转速与误差成正比 */
-            pid_pan_move_acc += out_pan;
-            int32_t step_pan = (int32_t)pid_pan_move_acc;
-            pid_pan_move_acc -= (float)step_pan;
-            if (step_pan != 0) {
-                gimbal_target_add_angle(PWM_CH_PAN, step_pan);
-            }
-        } else {
-            pid_pan_last_err = err_x;
-            pid_pan_err_filt = err_x;
-            pid_pan_move_acc = 0.0f;      /* 丢弃未下发余量，防残余推进 */
-            /* 死区内缓慢泄放积分，避免残余积分推着云台继续动 */
-            pid_pan_integral *= 0.8f;
-            if (pid_pan_integral < 0.5f && pid_pan_integral > -0.5f)
-                pid_pan_integral = 0.0f;
-            /* 刹车：清掉执行层未走完的在途行程，防继续同向冲过头 */
-            gimbal_target_hold(PWM_CH_PAN);
-        }
-
-        /* ---- 垂直(TILT)：以y误差驱动，若方向相反请反转符号 ---- */
-        if (err_y > TRACK_DEADZONE || err_y < -TRACK_DEADZONE) {
-            pid_tilt_err_filt = PID_ERR_ALPHA * err_y
-                              + (1.0f - PID_ERR_ALPHA) * pid_tilt_err_filt;
-
-            float pd_tilt = PID_KP * pid_tilt_err_filt
-                          + PID_KD * (pid_tilt_err_filt - pid_tilt_last_err);
-            if ((pd_tilt < PID_OUTPUT_LIMIT && pd_tilt > -PID_OUTPUT_LIMIT)
-                || (pd_tilt * pid_tilt_err_filt < 0.0f)) {
-                pid_tilt_integral += pid_tilt_err_filt;
-                if (pid_tilt_integral >  PID_INTEGRAL_LIMIT) pid_tilt_integral =  PID_INTEGRAL_LIMIT;
-                if (pid_tilt_integral < -PID_INTEGRAL_LIMIT) pid_tilt_integral = -PID_INTEGRAL_LIMIT;
-            }
-            pid_tilt_last_err = pid_tilt_err_filt;
-
-            out_tilt = pd_tilt + PID_KI * pid_tilt_integral;
-            if (out_tilt >  PID_OUTPUT_LIMIT) out_tilt =  PID_OUTPUT_LIMIT;
-            if (out_tilt < -PID_OUTPUT_LIMIT) out_tilt = -PID_OUTPUT_LIMIT;
-
-            pid_tilt_move_acc += out_tilt;
-            int32_t step_tilt = (int32_t)pid_tilt_move_acc;
-            pid_tilt_move_acc -= (float)step_tilt;
-            if (step_tilt != 0) {
-                gimbal_target_add_angle(PWM_CH_TILT, step_tilt);
-            }
-        } else {
-            pid_tilt_last_err = err_y;
-            pid_tilt_err_filt = err_y;
-            pid_tilt_move_acc = 0.0f;
-            pid_tilt_integral *= 0.8f;
-            if (pid_tilt_integral < 0.5f && pid_tilt_integral > -0.5f)
-                pid_tilt_integral = 0.0f;
-            gimbal_target_hold(PWM_CH_TILT);
-        }
-
-//        /* 跟踪调试日志：打印坐标、误差、PID输出、当前角度
-//         * 控制周期125ms(约8次/秒)，每周期打印一次便于调试 */
-//        LOG_DEBUG("[TRACK] coord=(%d,%d) err=(%.1f,%.1f) "
-//                 "out=(%.1f,%.1f) iPan=%.1f iTilt=%.1f "
-//                 "angle=(%d,%d)",
-//                 coord.x, coord.y, err_x, err_y,
-//                 out_pan, out_tilt,
-//                 pid_pan_integral, pid_tilt_integral,
-//                 (int)gimbal_get_angle(PWM_CH_PAN),
-//                 (int)gimbal_get_angle(PWM_CH_TILT));
-    }
 
     if (current_ms >= last_ms + 1000) {
         last_ms = current_ms;

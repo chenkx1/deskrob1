@@ -1,4 +1,5 @@
 #include "infrared.h"
+#include <string.h>
 
 
 
@@ -9,19 +10,15 @@
  */
 int check_infrared_frame(uint8_t *data)
 {
-    if (data[0] != 0x5A || data[1] != 0x5A)
+    if (!data || data[0] != 0x5A || data[1] != 0x5A ||
+        data[2] != 0x02 || data[3] != 0x06)
         return -1;
 
-    uint16_t data_len = ((uint16_t)data[3] << 8) | data[2];
-    uint16_t total_len = 4 + data_len + 2;
-
-    if (total_len > 1544 || (total_len & 0x01) || total_len < 4)
-        return -1;
-
+    const uint16_t total_len = INFRARED_FRAME_SIZE;
     uint16_t sum = 0;
     uint16_t i;
     for (i = 0; i < total_len - 2; i += 2) {
-        uint16_t word = ((uint16_t)data[i + 1] << 8) | data[i]; 
+        uint16_t word = ((uint16_t)data[i + 1] << 8) | data[i];
         sum += word;
     }
     uint16_t checksum = ((uint16_t)data[i + 1] << 8) | data[i];
@@ -112,7 +109,7 @@ int get_heat_center(uint8_t *frame, float delta_threshold, float *center_x, floa
 // ================= 头部识别与追踪（优化版） =================
 //
 // 识别准确率优化要点：
-//  1. 时域去噪：像素须连续 HOT_FRAMES_REQ 帧为热，消除单帧随机噪声
+//  1. 用场景温度中位数估算背景，存在状态由任务层按帧确认
 //  2. 坏点剔除：孤立热像素(4邻域无热邻点)视为传感器坏点，直接丢弃
 //  3. 温度显著性：团块峰值须高出环境温度 MIN_PROMINENCE，滤除墙面/电器等温热背景
 //  4. 温度加权质心：热核心权重更高，定位比几何质心更稳
@@ -129,15 +126,18 @@ static head_tracker_t tracker = { .alpha = 0.45f, .initialized = 0 };
 #define MAX_AREA        160     // 团块最大面积(像素)
 #define MIN_FILL        0.30f   // 最小包围盒填充率
 #define MIN_PROMINENCE  2.0f    // 团块峰值须高出环境温度的最小温差(℃)
-#define HOT_FRAMES_REQ  2       // 连续热帧数要求(时域去噪)
+#define TEMP_MIN_RAW   (-4000)
+#define TEMP_MAX_RAW   12500
+#define TEMP_BINS      166
 #define JUMP_GATE       4.0f    // 帧间跳变门限(像素)
 #define CONFIRM_FRAMES  2       // 跳变需连续一致的帧数
 #define MAX_CLUSTERS    16
 
 // 时域计数与跳变确认状态
-static uint8_t s_hot_cnt[IMG_PIX];
+static uint16_t s_histogram[TEMP_BINS];
 static float   s_cand_x, s_cand_y;
 static uint8_t s_cand_cnt = 0;
+static float s_accepted_x, s_accepted_y;
 
 // 大数组用 static，避免占用 8KB 任务栈
 static uint8_t  s_map[IMG_PIX];     // 0:非热 1:热(未访问) 2:已访问
@@ -152,47 +152,54 @@ static float distance(float x1, float y1, float x2, float y2) {
 }
 
 /**
- * @brief 获取用于追踪的头部中心坐标（时域去噪 + 连通域 + 温度加权 + 平滑滤波）
+ * @brief 获取用于追踪的头部中心坐标（连通域 + 温度加权 + 平滑滤波）
  * @param frame 原始数据帧
- * @param threshold_offset 连通域二值化温差阈值（推荐 1.0 ℃，环境温度+该值）
+ * @param threshold_offset 连通域二值化温差阈值（场景背景温度 + 该值）
  * @param out_x 输出：平滑后的头部中心列坐标 (0~31)
  * @param out_y 输出：平滑后的头部中心行坐标 (0~23)
- * @return 1: 成功获取追踪坐标, 0: 无任何热源
+ * @return 1: 有有效坐标, 2: 热区跳变待确认, 0: 无热区, -1: 无效温度帧
  */
 int get_head_tracking_coords(uint8_t *frame, float threshold_offset, float *out_x, float *out_y)
 {
-    if (!frame || frame[0] != 0x5A || frame[1] != 0x5A) return 0;
+    if (!frame || !out_x || !out_y || frame[0] != 0x5A || frame[1] != 0x5A) return -1;
 
-    // ---- 1. 阈值换算到整数域，避免逐像素浮点除法 ----
-    int16_t env_raw = (int16_t)(((uint16_t)frame[1541] << 8) | frame[1540]);
-    int16_t th_raw  = env_raw + (int16_t)(threshold_offset * 100.0f);
+    /* Temperatures are signed hundredths of a degree. Ignore isolated
+     * out-of-range pixels and reject a frame with too many invalid samples. */
+    int ambient = (int16_t)(((uint16_t)frame[1541] << 8) | frame[1540]);
+    if (ambient < TEMP_MIN_RAW || ambient > TEMP_MAX_RAW) return -1;
 
-    int has_hot = 0;
+    memset(s_histogram, 0, sizeof(s_histogram));
+    unsigned valid = 0;
     for (int i = 0; i < IMG_PIX; i++) {
         size_t off = 4 + (size_t)i * 2;
-        int16_t raw = (int16_t)(((uint16_t)frame[off + 1] << 8) | frame[off]);
-        s_raw_hot[i] = (raw > th_raw) ? 1 : 0;
-        // 时域去噪：连续为热才累计，否则清零
-        if (s_raw_hot[i]) {
-            if (s_hot_cnt[i] < HOT_FRAMES_REQ + 1) s_hot_cnt[i]++;
-            has_hot = 1;
-        } else {
-            s_hot_cnt[i] = 0;
+        int raw = (int16_t)(((uint16_t)frame[off + 1] << 8) | frame[off]);
+        if (raw >= TEMP_MIN_RAW && raw <= TEMP_MAX_RAW) {
+            s_histogram[(raw - TEMP_MIN_RAW) / 100]++;
+            valid++;
         }
     }
+    if (valid * 100 < IMG_PIX * 95) return -1;
 
-    if (!has_hot) {
-        s_cand_cnt = 0;
-        return 0;
+    unsigned cumulative = 0;
+    unsigned bin = 0;
+    for (; bin < TEMP_BINS; bin++) {
+        cumulative += s_histogram[bin];
+        if (cumulative > valid / 2) break;
+    }
+    int env_raw = TEMP_MIN_RAW + (int)bin * 100 + 50;
+    int th_raw = env_raw + (int)(threshold_offset * 100.0f);
+    for (int i = 0; i < IMG_PIX; i++) {
+        size_t off = 4 + (size_t)i * 2;
+        int raw = (int16_t)(((uint16_t)frame[off + 1] << 8) | frame[off]);
+        s_raw_hot[i] = raw > th_raw && raw >= TEMP_MIN_RAW && raw <= TEMP_MAX_RAW;
     }
 
-    // ---- 2. 二值化 + 坏点剔除，并累计全局加权质心作回退 ----
-    double fb_w = 0.0, fb_x = 0.0, fb_y = 0.0;
+    // Discard isolated hot pixels before extracting connected regions.
     for (int r = 0; r < IMG_H; r++) {
         for (int c = 0; c < IMG_W; c++) {
             int i = r * IMG_W + c;
             s_map[i] = 0;
-            if (!s_raw_hot[i] || s_hot_cnt[i] < HOT_FRAMES_REQ) continue;
+            if (!s_raw_hot[i]) continue;
 
             // 孤立热像素(4邻域无任何热邻点)视为坏点/噪声，剔除
             int nb_hot = 0;
@@ -204,13 +211,6 @@ int get_head_tracking_coords(uint8_t *frame, float threshold_offset, float *out_
 
             s_map[i] = 1;
 
-            // 全局温度加权质心（无有效团块时的回退，优于单取最高温像素）
-            size_t off = 4 + (size_t)i * 2;
-            int16_t raw = (int16_t)(((uint16_t)frame[off + 1] << 8) | frame[off]);
-            double w = (double)(raw - env_raw);
-            fb_w += w;
-            fb_x += w * c;
-            fb_y += w * r;
         }
     }
 
@@ -311,10 +311,6 @@ int get_head_tracking_coords(uint8_t *frame, float threshold_offset, float *out_
         }
         best_x = cx[best_idx];
         best_y = cy[best_idx];
-    } else if (fb_w > 0.0) {
-        // 无有效团块但有稳定热区：退化为全局温度加权质心
-        best_x = (float)(fb_x / fb_w);
-        best_y = (float)(fb_y / fb_w);
     } else {
         s_cand_cnt = 0;
         return 0;
@@ -327,7 +323,7 @@ int get_head_tracking_coords(uint8_t *frame, float threshold_offset, float *out_
         tracker.initialized = 1;
         s_cand_cnt = 0;
     } else {
-        float dist = distance(tracker.smooth_x, tracker.smooth_y, best_x, best_y);
+        float dist = distance(s_accepted_x, s_accepted_y, best_x, best_y);
         if (dist > JUMP_GATE) {
             // 大跳变：须连续多帧一致才接受（真实快速移动），否则保持原位
             if (s_cand_cnt > 0 && distance(best_x, best_y, s_cand_x, s_cand_y) < 3.0f) {
@@ -338,13 +334,10 @@ int get_head_tracking_coords(uint8_t *frame, float threshold_offset, float *out_
                 s_cand_cnt = 1;
             }
             if (s_cand_cnt < CONFIRM_FRAMES) {
-                *out_x = tracker.smooth_x;
-                *out_y = tracker.smooth_y;
-                return 1;
+                return 2;  /* Region exists; its new position is unconfirmed. */
             }
-            // 确认为真实移动，直接跟上
-            tracker.smooth_x = best_x;
-            tracker.smooth_y = best_y;
+            tracker.smooth_x = tracker.alpha * best_x + (1.0f - tracker.alpha) * tracker.smooth_x;
+            tracker.smooth_y = tracker.alpha * best_y + (1.0f - tracker.alpha) * tracker.smooth_y;
             s_cand_cnt = 0;
         } else {
             s_cand_cnt = 0;
@@ -354,9 +347,18 @@ int get_head_tracking_coords(uint8_t *frame, float threshold_offset, float *out_
         }
     }
 
+    s_accepted_x = best_x;
+    s_accepted_y = best_y;
+
     // 输出平滑后的坐标
     *out_x = tracker.smooth_x;
     *out_y = tracker.smooth_y;
 
     return 1;
+}
+
+void infrared_reset_tracking(void)
+{
+    tracker.initialized = 0;
+    s_cand_cnt = 0;
 }

@@ -73,7 +73,8 @@ static void ui_dispatch(const app_msg_t *msg)
         break;
     case APP_MSG_INFRARED_UPDATE:
         s_coordinate = msg->data.coordinate;
-        LOG_INFO("[IR] frame=%u x=%d y=%d", ++ir_frames,
+        LOG_INFO("[IR] sample=%u valid=%u x=%d y=%d", ++ir_frames,
+                 (unsigned)s_coordinate.head_flag,
                  (int)s_coordinate.x, (int)s_coordinate.y);
         break;
     case APP_MSG_OPEN_PAGE:

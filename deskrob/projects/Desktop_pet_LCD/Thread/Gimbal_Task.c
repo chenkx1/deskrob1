@@ -1,163 +1,190 @@
 #include "Gimbal_Task.h"
-#include "log.h"
+#include "infrared_task.h"
+#include <drv/tick.h>
+#include <math.h>
 
-#define GIMBAL_TASK_PRIORITY      6
-#define GIMBAL_TASK_STACK_SIZE    1024
+#define GIMBAL_TASK_PRIORITY 6
+#define GIMBAL_TASK_STACK_SIZE 1024
+#define LOOP_MS 10
+#define MAX_SPEED_DPS 66.0f
+#define MAX_ACCEL_DPS2 240.0f
+#define CONTROL_DT (LOOP_MS / 1000.0f)
+#define MANUAL_OVERRIDE_MS 750
+#define TRACK_DEADZONE_PX 2.0f
+#define TRACK_GAIN 0.55f
+#define TRACK_MAX_OFFSET_DEG 5.0f
+#define TRACK_MIN_DEG 10.0f
+#define TRACK_MAX_DEG 170.0f
 
-/* 内部位置以0.1°(x10)为单位，每周期(10ms)按定点步长累积前进，
- * 舵机脉宽每拍最多变约1us，物理上近似连续爬行，消除整度跳变的卡顿感。
- * 速度以"x10单位/周期 ×5"的定点数表示(避免浮点)：
- * 慢速档 16°/s -> 0.16°/周期 -> 1.6个x10单位 -> 8
- * 快速档 66°/s -> 0.66°/周期 -> 6.6个x10单位 -> 33 */
-#define GIMBAL_SLOW_STEP_U5     8
-#define GIMBAL_FAST_STEP_U5     33
+typedef struct {
+    float position;
+    float target;
+    float velocity;
+    uint32_t pulse_angle_x10;
+    bool automatic;
+} gimbal_axis_t;
 
-/* 距目标角度超过6°(=60个x10单位)时用快速档，否则用慢速档 */
-#define GIMBAL_FAST_DIST_X10    60
-
-/* 任务循环周期(ms)，作为计时累积粒度 */
-#define GIMBAL_LOOP_DELAY_MS    10
-
+static gimbal_axis_t axes[2];
+static volatile bool tracking_enabled;
+static uint64_t manual_ms;
+static bool manual_override;
 k_task_handle_t gimbal_task_handle;
 
-/* 目标角度(由外部接口写入，任务内读取) */
-static volatile int32_t g_target_pan  = 90;
-static volatile int32_t g_target_tilt = 90;
-
-/* 当前实际位置(任务内部维护，0.1°单位) */
-static int32_t g_pos_pan_x10  = 900;
-static int32_t g_pos_tilt_x10 = 900;
-
-
-/* 单通道匀速走位：定点累积步长，每周期向目标爬行不足0.2°，
- * 避免整度跳变+间歇停顿产生的"一卡一卡"感 */
-static uint32_t gimbal_slew_step(int32_t *p_pos_x10, int32_t target_x10,
-                                 uint32_t acc_u5, uint32_t ch)
+static float clamp(float value, float low, float high)
 {
-    int32_t dist = target_x10 - *p_pos_x10;
-
-    if (dist == 0)
-        return 0;   /* 已到位，余量清零，下次新目标从头起步 */
-
-    int32_t abs_dist = (dist > 0) ? dist : -dist;
-    uint32_t step_u5 = (abs_dist > GIMBAL_FAST_DIST_X10)
-                       ? GIMBAL_FAST_STEP_U5
-                       : GIMBAL_SLOW_STEP_U5;
-
-    acc_u5 += step_u5;
-    int32_t move_x10 = (int32_t)(acc_u5 / 5);   /* 定点数折算为x10单位 */
-    acc_u5 %= 5;
-
-    if (move_x10 > 0) {
-        if (move_x10 > abs_dist) move_x10 = abs_dist;   /* 不越过目标 */
-        if (dist < 0) move_x10 = -move_x10;
-        *p_pos_x10 += move_x10;
-        gimbal_set_angle_x10(ch, (uint32_t)*p_pos_x10);
-    }
-    return acc_u5;
+    if (value < low) return low;
+    if (value > high) return high;
+    return value;
 }
 
+static void hold_axis(gimbal_axis_t *axis)
+{
+    axis->target = axis->pulse_angle_x10 / 10.0f;
+    axis->position = axis->target;
+    axis->velocity = 0.0f;
+    axis->automatic = false;
+}
+
+static void cancel_tracking(void)
+{
+    for (unsigned ch = 0; ch < 2; ch++) {
+        if (axes[ch].automatic) hold_axis(&axes[ch]);
+    }
+}
+
+static void track_axis(gimbal_axis_t *axis, float error)
+{
+    if (fabsf(error) <= TRACK_DEADZONE_PX) {
+        /* Cancel any remaining automatic travel as the target enters deadband. */
+        if (axis->automatic) hold_axis(axis);
+        return;
+    }
+    if ((error < 0.0f && axis->position <= TRACK_MIN_DEG) ||
+        (error > 0.0f && axis->position >= TRACK_MAX_DEG)) {
+        if (axis->automatic) hold_axis(axis);
+        return;
+    }
+    float offset = (fabsf(error) - TRACK_DEADZONE_PX) * TRACK_GAIN;
+    offset = fminf(offset, TRACK_MAX_OFFSET_DEG);
+    float target = axis->position + copysignf(offset, error);
+    axis->target = error > 0.0f ? fminf(target, TRACK_MAX_DEG)
+                                : fmaxf(target, TRACK_MIN_DEG);
+    axis->automatic = true;
+}
+
+static void slew(gimbal_axis_t *axis, unsigned ch)
+{
+    float error = axis->target - axis->position;
+    if (error == 0.0f && axis->velocity == 0.0f) return;
+
+    /* Brake as the remaining distance shrinks. A reversal first decelerates
+     * the axis, while an invalid thermal target is held immediately. */
+    float dv = MAX_ACCEL_DPS2 * CONTROL_DT;
+    /* Reserve this tick's travel as well as the continuous braking distance. */
+    float braking_speed = sqrtf(dv * dv + 2.0f * MAX_ACCEL_DPS2 * fabsf(error)) - dv;
+    float desired = copysignf(fminf(MAX_SPEED_DPS, braking_speed), error);
+    float velocity = axis->velocity + clamp(desired - axis->velocity, -dv, dv);
+    float position = clamp(axis->position + velocity * CONTROL_DT, 0.0f, 180.0f);
+    if (fabsf(error) <= dv * CONTROL_DT && fabsf(axis->velocity) <= dv) {
+        position = axis->target;
+        velocity = 0.0f;
+    }
+    if (position <= 0.0f || position >= 180.0f) velocity = 0.0f;
+
+    uint32_t angle_x10 = (uint32_t)(position * 10.0f + 0.5f);
+    if (angle_x10 != axis->pulse_angle_x10 && gimbal_set_angle_x10(ch, angle_x10) < 0) {
+        hold_axis(axis);
+        return;
+    }
+    axis->pulse_angle_x10 = angle_x10;
+    axis->position = position;
+    axis->velocity = velocity;
+}
+
+static bool gimbal_is_idle(void)
+{
+    return axes[0].position == axes[0].target && axes[0].velocity == 0.0f &&
+           axes[1].position == axes[1].target && axes[1].velocity == 0.0f;
+}
 
 static void gimbal_task_fun(void *arg)
 {
-    uint32_t pan_acc_u5  = 0;
-    uint32_t tilt_acc_u5 = 0;
+    (void)arg;
+    uint32_t last_sequence = 0;
+    for (;;) {
+        infrared_snapshot_t heat = infrared_get_snapshot();
+        uint64_t now = csi_tick_get_ms();
+        if (!tracking_enabled || !heat.target_valid ||
+            (manual_override && (!gimbal_is_idle() || now - manual_ms < MANUAL_OVERRIDE_MS))) {
+            cancel_tracking();
+            last_sequence = heat.sequence;
+        } else if (heat.sequence != last_sequence) {
+            manual_override = false;
+            last_sequence = heat.sequence;
+            track_axis(&axes[PWM_CH_PAN], heat.x - 15.5f);
+            track_axis(&axes[PWM_CH_TILT], heat.y - 11.5f);
+        }
 
-    while (1)
-    {
-        csi_kernel_delay_ms(GIMBAL_LOOP_DELAY_MS);
-
-        /* volatile目标值先读入局部变量并折算为x10单位，
-         * 避免一周期内多次读取不一致 */
-        int32_t target_pan_x10  = g_target_pan  * 10;
-        int32_t target_tilt_x10 = g_target_tilt * 10;
-
-        pan_acc_u5  = gimbal_slew_step(&g_pos_pan_x10,  target_pan_x10,
-                                       pan_acc_u5,  PWM_CH_PAN);
-        tilt_acc_u5 = gimbal_slew_step(&g_pos_tilt_x10, target_tilt_x10,
-                                       tilt_acc_u5, PWM_CH_TILT);
-
-        // set_page_switch_blocked((g_pos_pan_x10 != target_pan_x10) ||
-        //                         (g_pos_tilt_x10 != target_tilt_x10));
+        slew(&axes[PWM_CH_PAN], PWM_CH_PAN);
+        slew(&axes[PWM_CH_TILT], PWM_CH_TILT);
+        csi_kernel_delay_ms(gimbal_is_idle() && infrared_is_standby() ? 40 : LOOP_MS);
     }
 }
 
-
 void Gimbal_Task_Create(void)
 {
-    /* 同步当前位置记录(整度折算为x10单位) */
-    g_pos_pan_x10  = (int32_t)gimbal_get_angle(PWM_CH_PAN)  * 10;
-    g_pos_tilt_x10 = (int32_t)gimbal_get_angle(PWM_CH_TILT) * 10;
-    g_target_pan   = g_pos_pan_x10  / 10;
-    g_target_tilt  = g_pos_tilt_x10 / 10;
-
-    csi_kernel_task_new((k_task_entry_t)gimbal_task_fun,
-                        "gimbal_task_fun",
-                        NULL,
-                        GIMBAL_TASK_PRIORITY,
-                        0,
-                        NULL,
-                        GIMBAL_TASK_STACK_SIZE,
-                        &gimbal_task_handle);
-
-    LOG_INFO("GimbalTask created, priority=%d, stack=%d",
-             GIMBAL_TASK_PRIORITY, GIMBAL_TASK_STACK_SIZE);
+    for (unsigned ch = 0; ch < 2; ch++) {
+        axes[ch].position = axes[ch].target = gimbal_get_angle(ch);
+        axes[ch].pulse_angle_x10 = (uint32_t)axes[ch].position * 10;
+    }
+    csi_kernel_task_new(gimbal_task_fun, "gimbal_task_fun", NULL,
+                        GIMBAL_TASK_PRIORITY, 0, NULL,
+                        GIMBAL_TASK_STACK_SIZE, &gimbal_task_handle);
 }
 
+void gimbal_tracking_set_enabled(bool enabled)
+{
+    if (tracking_enabled == enabled) return;
+
+    csi_kernel_sched_suspend();
+    tracking_enabled = enabled;
+    if (!enabled) cancel_tracking();
+    csi_kernel_sched_resume(0);
+}
+
+static void begin_manual_command(void)
+{
+    cancel_tracking();
+    manual_ms = csi_tick_get_ms();
+    manual_override = true;
+}
 
 void gimbal_target_set_angle(uint32_t ch, uint32_t deg)
 {
     if (ch >= 2) return;
-    if (deg > 180) deg = 180;
 
-    if (ch == PWM_CH_PAN)
-        g_target_pan = (int32_t)deg;
-    else
-        g_target_tilt = (int32_t)deg;
+    csi_kernel_sched_suspend();
+    begin_manual_command();
+    axes[ch].target = deg > 180 ? 180.0f : (float)deg;
+    csi_kernel_sched_resume(0);
 }
-
 
 void gimbal_target_add_angle(uint32_t ch, int32_t delta)
 {
     if (ch >= 2) return;
 
-    volatile int32_t *p_target;
-    int32_t old_val;
-    int32_t new_val;
-
-    if (ch == PWM_CH_PAN)
-        p_target = &g_target_pan;
-    else
-        p_target = &g_target_tilt;
-
-    /* 读-改-写非原子：多生产者(AI_Task/触摸)并发调用会丢增量，
-     * 挂起调度器构造临界区保护 */
     csi_kernel_sched_suspend();
-    old_val = *p_target;
-    new_val = old_val + delta;
-    if (new_val < 0)   new_val = 0;
-    if (new_val > 180) new_val = 180;
-    *p_target = new_val;
+    begin_manual_command();
+    axes[ch].target = clamp(axes[ch].target + (float)delta, 0.0f, 180.0f);
     csi_kernel_sched_resume(0);
-
-    /* 诊断日志：观察目标角实际变化，CLAMPED表示被0~180限幅吃掉行程 */
-    LOG_INFO("Gimbal ch%d target %d -> %d (delta %d%s)",
-             (int)ch, (int)old_val, (int)new_val, (int)delta,
-             (new_val - old_val != delta) ? ", CLAMPED" : "");
 }
-
 
 void gimbal_target_hold(uint32_t ch)
 {
     if (ch >= 2) return;
 
-    /* 刹车：目标钉在当前实际位置，丢弃尚未走完的在途行程，
-     * 用于追踪收敛(误差进死区)时防止继续同向冲过头。
-     * 挂起调度器保证与走位任务不并发读写 */
     csi_kernel_sched_suspend();
-    if (ch == PWM_CH_PAN)
-        g_target_pan = g_pos_pan_x10 / 10;
-    else
-        g_target_tilt = g_pos_tilt_x10 / 10;
+    begin_manual_command();
+    hold_axis(&axes[ch]);
     csi_kernel_sched_resume(0);
 }

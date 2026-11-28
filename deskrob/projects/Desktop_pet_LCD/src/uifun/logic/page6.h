@@ -43,4 +43,6 @@ void ui_page6_on_progress_changed(progress_t *progress, uint16_t val);
  */
 void ui_page6_on_animation_play_end(animation_t *animation);
 
+void ui_page6_refresh(void);
+
 #endif /*_LOGIC_PAGE6_H_*/

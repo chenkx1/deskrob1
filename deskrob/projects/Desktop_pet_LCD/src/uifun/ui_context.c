@@ -1,4 +1,5 @@
 #include "context/guicontext.h"
+#include "Gimbal_Task.h"
 
 #include "logic/main.h"
 #include "logic/page1.h"
@@ -47,6 +48,7 @@ void on_page_open(uint8_t page) {
   };
   if(page < sizeof(callbacks)/sizeof(Callback)) {
     if (previous_page == 4 && page != 4) ui_page4_on_page_close();
+    if (page != 0) gimbal_tracking_set_enabled(false);
     previous_page = page;
     (callbacks[page])(page);
   }
